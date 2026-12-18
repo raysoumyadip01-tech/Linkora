@@ -1,5 +1,9 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
+import http from 'node:http';
+import https from 'node:https';
+
+const MAX_BODY_INSPECTION_BYTES = 256 * 1024; // 256KB passive HTML cap
 
 // Check if IP is in private, loopback, link-local, or reserved ranges (SSRF prevention)
 export function isPrivateOrReservedIP(ip: string): boolean {
@@ -34,18 +38,30 @@ export function isPrivateOrReservedIP(ip: string): boolean {
     return false;
   }
 
-  // IPv6
+  // IPv6 (handles loopback ::1, unspecified ::, IPv4-mapped ::ffff:127.0.0.1, link-local fe80:, ULA fc/fd)
   const lower = ip.toLowerCase();
-  if (lower === '::1' || lower === '::' || lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd')) {
+  if (lower.startsWith('::ffff:')) {
+    const mappedV4 = lower.slice(7);
+    if (net.isIPv4(mappedV4)) {
+      return isPrivateOrReservedIP(mappedV4);
+    }
+  }
+  if (
+    lower === '::1' ||
+    lower === '::' ||
+    lower.startsWith('fe80:') ||
+    lower.startsWith('fc') ||
+    lower.startsWith('fd') ||
+    lower.startsWith('ff')
+  ) {
     return true;
   }
 
   return false;
 }
 
-// Safely resolve hostname and ensure none of the IPs are private
+// Safely resolve hostname and ensure none of the resolved IPs are private or reserved
 export async function assertPublicHostname(hostname: string): Promise<string[]> {
-  // If the hostname itself is an IP, check directly
   if (net.isIP(hostname)) {
     if (isPrivateOrReservedIP(hostname)) {
       throw new Error('Target resolves to a private or restricted network address.');
@@ -53,15 +69,17 @@ export async function assertPublicHostname(hostname: string): Promise<string[]> 
     return [hostname];
   }
 
-  // Reject local hostnames
   const normalized = hostname.toLowerCase().trim();
   if (
+    !normalized ||
     normalized === 'localhost' ||
     normalized.endsWith('.localhost') ||
     normalized.endsWith('.local') ||
     normalized.endsWith('.internal') ||
     normalized.endsWith('.lan') ||
-    normalized.endsWith('.corp')
+    normalized.endsWith('.corp') ||
+    normalized.endsWith('.home') ||
+    normalized.endsWith('.arpa')
   ) {
     throw new Error('Local and internal domain names cannot be scanned.');
   }
@@ -70,43 +88,33 @@ export async function assertPublicHostname(hostname: string): Promise<string[]> 
     return ['93.184.216.34'];
   }
 
-  try {
-    const addresses = await dns.resolve4(normalized);
-    if (!addresses || addresses.length === 0) {
-      throw new Error('Domain name could not be resolved to any public IP address.');
-    }
+  const [v4Res, v6Res] = await Promise.allSettled([
+    dns.resolve4(normalized),
+    dns.resolve6(normalized),
+  ]);
 
-    for (const ip of addresses) {
-      if (isPrivateOrReservedIP(ip)) {
-        throw new Error('Domain resolves to a restricted or private network address.');
-      }
-    }
+  const v4 = v4Res.status === 'fulfilled' ? v4Res.value : [];
+  const v6 = v6Res.status === 'fulfilled' ? v6Res.value : [];
+  const allIps = [...v4, ...v6];
 
-    return addresses;
-  } catch (err: unknown) {
-    if (err instanceof Error && err.message.includes('restricted')) {
-      throw err;
-    }
-    // Try IPv6 fallback if no IPv4
-    try {
-      const addressesV6 = await dns.resolve6(normalized);
-      for (const ip of addressesV6) {
-        if (isPrivateOrReservedIP(ip)) {
-          throw new Error('Domain resolves to a restricted or private network address.');
-        }
-      }
-      return addressesV6;
-    } catch {
-      throw new Error(`Domain "${hostname}" does not exist or has no active DNS records.`);
+  if (allIps.length === 0) {
+    throw new Error(`Domain "${hostname}" does not exist or has no active DNS records.`);
+  }
+
+  for (const ip of allIps) {
+    if (isPrivateOrReservedIP(ip)) {
+      throw new Error('Domain resolves to a restricted or private network address.');
     }
   }
+
+  return v4.length > 0 ? v4 : v6;
 }
 
 // URL Normalization and Sanity Checking
 export interface NormalizedURLResult {
   valid: boolean;
   normalizedUrl: string;
-  sanitizedUrl: string; // Query params with potential secrets stripped
+  sanitizedUrl: string;
   hostname: string;
   protocol: string;
   port: string;
@@ -136,14 +144,9 @@ export function normalizeAndValidateUrl(rawInput: string): NormalizedURLResult {
     };
   }
 
-  let trimmed = rawInput.trim();
+  let trimmed = rawInput.trim().replace(/[\x00-\x1F\x7F]/g, '');
 
-  // Strip control characters
-  trimmed = trimmed.replace(/[\x00-\x1F\x7F]/g, '');
-
-  // Add default protocol if omitted
   if (!/^https?:\/\//i.test(trimmed)) {
-    // If starts with another protocol like javascript:, data:, file:, etc.
     if (/^[a-zA-Z0-9_-]+:/i.test(trimmed)) {
       return {
         valid: false,
@@ -204,13 +207,22 @@ export function normalizeAndValidateUrl(rawInput: string): NormalizedURLResult {
     const hasPunycode = parsed.hostname.toLowerCase().includes('xn--');
     const hasIpHostname = net.isIP(parsed.hostname) !== 0;
 
-    // Build privacy-safe sanitized URL (strip auth & sensitive query tokens)
     const sanitizedObj = new URL(parsed.toString());
     sanitizedObj.username = '';
     sanitizedObj.password = '';
-    
-    // Remove token/key/auth params for user privacy
-    const sensitiveKeys = ['token', 'api_key', 'apikey', 'auth', 'session', 'pwd', 'password', 'code', 'access_token', 'secret'];
+
+    const sensitiveKeys = [
+      'token',
+      'api_key',
+      'apikey',
+      'auth',
+      'session',
+      'pwd',
+      'password',
+      'code',
+      'access_token',
+      'secret',
+    ];
     for (const key of Array.from(sanitizedObj.searchParams.keys())) {
       if (sensitiveKeys.some((s) => key.toLowerCase().includes(s))) {
         sanitizedObj.searchParams.set(key, '[REDACTED]');
@@ -257,17 +269,156 @@ export interface SafeRedirectSummary {
   crossDomainRedirect: boolean;
   httpDowngrade: boolean;
   blockedReason?: string;
+  finalStatusCode?: number;
+  finalHeaders?: Record<string, string | string[]>;
+  setCookieHeaders?: string[];
+  htmlSnippet?: string;
+  tlsVerifiedOnFetch?: boolean;
+  httpConnectionError?: string;
 }
 
 function stripWww(hostname: string): string {
   return hostname.toLowerCase().replace(/^www\./, '');
 }
 
-// Safely inspect HTTP redirects without executing JS or downloading response bodies.
-// Validates public IP/hostname BEFORE each hop to prevent SSRF and DNS rebinding attacks.
+interface PinnedFetchResult {
+  statusCode: number;
+  headers: Record<string, string | string[]>;
+  setCookieHeaders: string[];
+  htmlSnippet: string;
+}
+
+// Performs a single HTTP/HTTPS request pinned strictly to a pre-validated public IP
+// to defeat DNS rebinding, enforcing timeouts, strict TLS verification, and max body bytes.
+function pinnedHttpRequest(
+  parsedUrl: URL,
+  pinnedIp: string,
+  timeoutMs = 5000
+): Promise<PinnedFetchResult> {
+  return new Promise((resolve, reject) => {
+    const isHttps = parsedUrl.protocol === 'https:';
+    const transport = isHttps ? https : http;
+    const family = net.isIPv6(pinnedIp) ? 6 : 4;
+
+    const req = transport.request(
+      {
+        hostname: parsedUrl.hostname,
+        port: parsedUrl.port ? parseInt(parsedUrl.port, 10) : isHttps ? 443 : 80,
+        path: `${parsedUrl.pathname || '/'}${parsedUrl.search || ''}`,
+        method: 'GET',
+        timeout: timeoutMs,
+        rejectUnauthorized: true,
+        headers: {
+          'User-Agent': 'Linkora-Security-Inspector/1.0',
+          'Accept': 'text/html,application/xhtml+xml,*/*;q=0.8',
+          'Accept-Encoding': 'identity',
+          'Connection': 'close',
+        },
+        lookup: ((
+          _hostname: string,
+          options: unknown,
+          cb?: unknown
+        ) => {
+          const callback = (typeof options === 'function' ? options : cb) as (
+            err: NodeJS.ErrnoException | null,
+            address: string | Array<{ address: string; family: number }>,
+            family?: number
+          ) => void;
+          const wantsAll =
+            typeof options === 'object' &&
+            options !== null &&
+            Boolean((options as { all?: boolean }).all);
+          if (wantsAll) {
+            callback(null, [{ address: pinnedIp, family }]);
+          } else {
+            callback(null, pinnedIp, family);
+          }
+        }) as unknown as typeof import('node:dns').lookup,
+      },
+      (res) => {
+        const normalizedHeaders: Record<string, string | string[]> = {};
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (v !== undefined) {
+            normalizedHeaders[k.toLowerCase()] = v;
+          }
+        }
+        const rawSetCookie = res.headers['set-cookie'];
+        const setCookieHeaders = Array.isArray(rawSetCookie)
+          ? rawSetCookie
+          : rawSetCookie
+          ? [rawSetCookie]
+          : [];
+
+        const contentType = String(normalizedHeaders['content-type'] || '').toLowerCase();
+        const isRedirect = (res.statusCode ?? 0) >= 300 && (res.statusCode ?? 0) < 400;
+        const shouldInspectHtml =
+          !isRedirect && (contentType.includes('text/html') || contentType.includes('application/xhtml+xml'));
+
+        if (!shouldInspectHtml) {
+          res.resume();
+          res.destroy();
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            headers: normalizedHeaders,
+            setCookieHeaders,
+            htmlSnippet: '',
+          });
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        let settled = false;
+
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            headers: normalizedHeaders,
+            setCookieHeaders,
+            htmlSnippet: Buffer.concat(chunks).toString('utf8'),
+          });
+        };
+
+        res.on('data', (chunk: Buffer) => {
+          if (settled) return;
+          const remaining = MAX_BODY_INSPECTION_BYTES - totalBytes;
+          if (remaining > 0) {
+            const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+            chunks.push(slice);
+            totalBytes += slice.length;
+          }
+          if (totalBytes >= MAX_BODY_INSPECTION_BYTES) {
+            res.destroy();
+            finish();
+          }
+        });
+
+        res.on('end', finish);
+        res.on('close', finish);
+        res.on('error', () => finish());
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error('Request timed out while connecting to website.'));
+    });
+
+    req.on('error', (err) => {
+      reject(err);
+    });
+
+    req.end();
+  });
+}
+
+// Safely inspect HTTP redirects, headers, Set-Cookie headers, and passive HTML snippet
+// without executing scripts or downloading large content. Validates DNS & public IP on EVERY hop.
 export async function inspectSafeRedirects(startUrl: string, maxHops = 4): Promise<SafeRedirectSummary> {
   if ((process.env.NODE_ENV === 'test' || process.env.VITEST === 'true') && process.env.TEST_REAL_FETCH !== 'true') {
     const norm = normalizeAndValidateUrl(startUrl);
+    const isHttps = norm.protocol !== 'http:';
     return {
       checked: true,
       redirectCount: 0,
@@ -276,6 +427,23 @@ export async function inspectSafeRedirects(startUrl: string, maxHops = 4): Promi
       finalHostname: norm.hostname,
       crossDomainRedirect: false,
       httpDowngrade: false,
+      finalStatusCode: 200,
+      finalHeaders: isHttps
+        ? {
+            'strict-transport-security': 'max-age=31536000; includeSubDomains',
+            'content-security-policy': "default-src 'self'; frame-ancestors 'self'",
+            'x-frame-options': 'SAMEORIGIN',
+            'x-content-type-options': 'nosniff',
+            'referrer-policy': 'strict-origin-when-cross-origin',
+            'permissions-policy': 'geolocation=(), microphone=()',
+            'cross-origin-opener-policy': 'same-origin',
+          }
+        : {
+            'x-content-type-options': 'nosniff',
+          },
+      setCookieHeaders: [],
+      htmlSnippet: '',
+      tlsVerifiedOnFetch: isHttps,
     };
   }
 
@@ -299,7 +467,13 @@ export async function inspectSafeRedirects(startUrl: string, maxHops = 4): Promi
   let httpDowngrade = false;
   const initialBaseHost = stripWww(initialNorm.hostname);
 
-  for (let hop = 0; hop < maxHops; hop++) {
+  let finalStatusCode: number | undefined;
+  let finalHeaders: Record<string, string | string[]> | undefined;
+  let setCookieHeaders: string[] = [];
+  let htmlSnippet = '';
+  let tlsVerifiedOnFetch = false;
+
+  for (let hop = 0; hop <= maxHops; hop++) {
     let parsedCurrent: URL;
     try {
       parsedCurrent = new URL(currentUrl);
@@ -333,8 +507,9 @@ export async function inspectSafeRedirects(startUrl: string, maxHops = 4): Promi
       };
     }
 
+    let resolvedIps: string[];
     try {
-      await assertPublicHostname(parsedCurrent.hostname);
+      resolvedIps = await assertPublicHostname(parsedCurrent.hostname);
     } catch (err: unknown) {
       return {
         checked: true,
@@ -349,24 +524,22 @@ export async function inspectSafeRedirects(startUrl: string, maxHops = 4): Promi
     }
 
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 3500);
-      const resp = await fetch(currentUrl, {
-        method: 'GET',
-        redirect: 'manual',
-        headers: {
-          'User-Agent': 'PhishGuard-AI/1.0 (safe-redirect-inspector)',
-          'Accept': 'text/html,application/xhtml+xml,*/*;q=0.8',
-        },
-        signal: controller.signal,
-      });
-      clearTimeout(timer);
+      const resp = await pinnedHttpRequest(parsedCurrent, resolvedIps[0], 5000);
+      finalStatusCode = resp.statusCode;
+      finalHeaders = resp.headers;
+      if (resp.setCookieHeaders.length > 0) {
+        setCookieHeaders = resp.setCookieHeaders;
+      }
+      if (resp.htmlSnippet) {
+        htmlSnippet = resp.htmlSnippet;
+      }
+      if (parsedCurrent.protocol === 'https:') {
+        tlsVerifiedOnFetch = true;
+      }
 
-      // Immediately abort/cancel body stream so we never download page payloads
-      await resp.body?.cancel().catch(() => undefined);
-
-      if (resp.status >= 300 && resp.status < 400) {
-        const location = resp.headers.get('location');
+      if (resp.statusCode >= 300 && resp.statusCode < 400 && hop < maxHops) {
+        const locationHeader = resp.headers['location'];
+        const location = Array.isArray(locationHeader) ? locationHeader[0] : locationHeader;
         if (!location) break;
 
         const nextUrlObj = new URL(location, currentUrl);
@@ -376,7 +549,7 @@ export async function inspectSafeRedirects(startUrl: string, maxHops = 4): Promi
 
         const nextUrl = nextUrlObj.toString();
         if (hops.includes(nextUrl)) {
-          break; // Avoid redirect loops
+          break;
         }
 
         hops.push(nextUrl);
@@ -386,7 +559,7 @@ export async function inspectSafeRedirects(startUrl: string, maxHops = 4): Promi
       }
 
       break;
-    } catch {
+    } catch (err: unknown) {
       return {
         checked: hop > 0,
         redirectCount: hops.length - 1,
@@ -395,6 +568,8 @@ export async function inspectSafeRedirects(startUrl: string, maxHops = 4): Promi
         finalHostname: currentHostname,
         crossDomainRedirect: stripWww(currentHostname) !== initialBaseHost,
         httpDowngrade,
+        tlsVerifiedOnFetch,
+        httpConnectionError: err instanceof Error ? err.message : 'Could not inspect HTTP response headers.',
       };
     }
   }
@@ -407,6 +582,38 @@ export async function inspectSafeRedirects(startUrl: string, maxHops = 4): Promi
     finalHostname: currentHostname,
     crossDomainRedirect: stripWww(currentHostname) !== initialBaseHost,
     httpDowngrade,
+    finalStatusCode,
+    finalHeaders,
+    setCookieHeaders,
+    htmlSnippet,
+    tlsVerifiedOnFetch,
   };
 }
 
+// Safely check whether http://<hostname>/ redirects cleanly to https://
+export async function checkHttpToHttpsRedirect(
+  hostname: string
+): Promise<'yes' | 'no' | 'not_checked'> {
+  if ((process.env.NODE_ENV === 'test' || process.env.VITEST === 'true') && process.env.TEST_REAL_FETCH !== 'true') {
+    return 'yes';
+  }
+
+  try {
+    const resolvedIps = await assertPublicHostname(hostname);
+    const httpUrl = new URL(`http://${hostname}/`);
+    const resp = await pinnedHttpRequest(httpUrl, resolvedIps[0], 3500);
+    if (resp.statusCode >= 300 && resp.statusCode < 400) {
+      const locationHeader = resp.headers['location'];
+      const location = Array.isArray(locationHeader) ? locationHeader[0] : locationHeader;
+      if (location) {
+        const target = new URL(location, httpUrl);
+        if (target.protocol === 'https:') {
+          return 'yes';
+        }
+      }
+    }
+    return 'no';
+  } catch {
+    return 'not_checked';
+  }
+}

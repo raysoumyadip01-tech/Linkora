@@ -4,7 +4,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
+  AwarenessProgressState,
   DatabaseStatus,
+  IncidentCategory,
+  IncidentEvidenceAttachment,
+  IncidentRecord,
+  IncidentSeverity,
+  IncidentStatus,
+  IncidentTimelineEntry,
   ScanHistoryItem,
   ScanResultPayload,
   ScanType,
@@ -191,12 +198,39 @@ async function bootstrapPostgresTables(client: pg.PoolClient) {
       created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
     );
 
+    CREATE TABLE IF NOT EXISTS incidents (
+      id VARCHAR(36) PRIMARY KEY,
+      user_id VARCHAR(36) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      title VARCHAR(200) NOT NULL,
+      category VARCHAR(48) NOT NULL,
+      severity VARCHAR(24) NOT NULL,
+      status VARCHAR(24) NOT NULL,
+      occurred_at VARCHAR(64) NOT NULL,
+      affected_asset VARCHAR(255) NOT NULL,
+      description TEXT NOT NULL,
+      evidence_notes TEXT DEFAULT '',
+      evidence_files JSONB DEFAULT '[]',
+      completed_steps JSONB DEFAULT '[]',
+      timeline JSONB DEFAULT '[]',
+      created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS awareness_progress (
+      user_id VARCHAR(36) PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      completed_topics JSONB NOT NULL DEFAULT '[]',
+      quiz_results JSONB NOT NULL DEFAULT '{}',
+      completed_scenarios JSONB NOT NULL DEFAULT '[]',
+      updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+    );
+
     CREATE INDEX IF NOT EXISTS idx_scans_user_id ON scans(user_id);
     CREATE INDEX IF NOT EXISTS idx_scans_created_at ON scans(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_scans_user_created ON scans(user_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_scans_user_verdict ON scans(user_id, verdict);
     CREATE INDEX IF NOT EXISTS idx_scans_user_type ON scans(user_id, scan_type);
     CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash);
+    CREATE INDEX IF NOT EXISTS idx_incidents_user_updated ON incidents(user_id, updated_at DESC);
   `);
 }
 
@@ -258,10 +292,37 @@ function bootstrapSqliteTables(db: DatabaseSync) {
       created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
 
+    CREATE TABLE IF NOT EXISTS incidents (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      category TEXT NOT NULL,
+      severity TEXT NOT NULL,
+      status TEXT NOT NULL,
+      occurred_at TEXT NOT NULL,
+      affected_asset TEXT NOT NULL,
+      description TEXT NOT NULL,
+      evidence_notes TEXT DEFAULT '',
+      evidence_files TEXT DEFAULT '[]',
+      completed_steps TEXT DEFAULT '[]',
+      timeline TEXT DEFAULT '[]',
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS awareness_progress (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      completed_topics TEXT NOT NULL DEFAULT '[]',
+      quiz_results TEXT NOT NULL DEFAULT '{}',
+      completed_scenarios TEXT NOT NULL DEFAULT '[]',
+      updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+
     CREATE INDEX IF NOT EXISTS idx_scans_user_id ON scans(user_id);
     CREATE INDEX IF NOT EXISTS idx_scans_created_at ON scans(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_scans_user_created ON scans(user_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash);
+    CREATE INDEX IF NOT EXISTS idx_incidents_user_updated ON incidents(user_id, updated_at DESC);
   `);
 }
 
@@ -506,6 +567,8 @@ export async function getUserScanHistory(
         sanitizedInput: row.original_input_reference,
         verdict: row.verdict,
         riskLevel: row.risk_level,
+        riskScore: details?.riskScore ?? null,
+        riskCategory: details?.riskCategory,
         evidenceSummary: row.evidence_summary || '',
         findingsHighlight: extractFindingsHighlight(details),
         createdAt: new Date(row.created_at).toISOString(),
@@ -570,6 +633,8 @@ export async function getUserScanHistory(
         sanitizedInput: row.original_input_reference,
         verdict: row.verdict,
         riskLevel: row.risk_level,
+        riskScore: details?.riskScore ?? null,
+        riskCategory: details?.riskCategory,
         evidenceSummary: row.evidence_summary || '',
         findingsHighlight: extractFindingsHighlight(details),
         createdAt: row.created_at,
@@ -848,6 +913,8 @@ export async function deleteUserAccount(userId: string): Promise<boolean> {
       await client.query('BEGIN');
       await client.query('DELETE FROM scans WHERE user_id = $1', [userId]);
       await client.query('DELETE FROM security_events WHERE user_id = $1', [userId]);
+      await client.query('DELETE FROM incidents WHERE user_id = $1', [userId]);
+      await client.query('DELETE FROM awareness_progress WHERE user_id = $1', [userId]);
       const del = await client.query('DELETE FROM users WHERE id = $1', [userId]);
       await client.query('COMMIT');
       return (del.rowCount ?? 0) > 0;
@@ -864,6 +931,8 @@ export async function deleteUserAccount(userId: string): Promise<boolean> {
     try {
       sqliteDb.prepare('DELETE FROM scans WHERE user_id = ?').run(userId);
       sqliteDb.prepare('DELETE FROM security_events WHERE user_id = ?').run(userId);
+      sqliteDb.prepare('DELETE FROM incidents WHERE user_id = ?').run(userId);
+      sqliteDb.prepare('DELETE FROM awareness_progress WHERE user_id = ?').run(userId);
       const info = sqliteDb.prepare('DELETE FROM users WHERE id = ?').run(userId);
       sqliteDb.exec('COMMIT');
       return Number(info.changes) > 0;
@@ -1032,4 +1101,386 @@ export async function recordSecurityEvent(
       console.warn('[Linkora DB] Could not record security event:', e instanceof Error ? e.message : 'Unknown error');
     }
   }
+}
+
+// ============================================================================
+// Incident Response Persistence (Strict Owner-Scoped Authorization)
+// ============================================================================
+
+function parseJsonField<T>(val: unknown, fallback: T): T {
+  if (val === null || val === undefined) return fallback;
+  if (typeof val !== 'string') return val as T;
+  try {
+    return JSON.parse(val) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function mapIncidentRow(row: Record<string, unknown>): IncidentRecord {
+  return {
+    id: String(row.id),
+    userId: String(row.user_id),
+    title: String(row.title),
+    category: String(row.category) as IncidentCategory,
+    severity: String(row.severity) as IncidentSeverity,
+    status: String(row.status) as IncidentStatus,
+    occurredAt: String(row.occurred_at),
+    affectedAsset: String(row.affected_asset),
+    description: String(row.description),
+    evidenceNotes: String(row.evidence_notes || ''),
+    evidenceFiles: parseJsonField<IncidentEvidenceAttachment[]>(row.evidence_files, []),
+    completedSteps: parseJsonField<number[]>(row.completed_steps, []),
+    timeline: parseJsonField<IncidentTimelineEntry[]>(row.timeline, []),
+    createdAt:
+      row.created_at instanceof Date
+        ? row.created_at.toISOString()
+        : String(row.created_at || new Date().toISOString()),
+    updatedAt:
+      row.updated_at instanceof Date
+        ? row.updated_at.toISOString()
+        : String(row.updated_at || new Date().toISOString()),
+  };
+}
+
+export interface IncidentFilterOptions {
+  status?: IncidentStatus | 'all';
+  severity?: IncidentSeverity | 'all';
+  search?: string;
+}
+
+export async function listUserIncidents(
+  userId: string,
+  filters: IncidentFilterOptions = {}
+): Promise<IncidentRecord[]> {
+  const status = filters.status && filters.status !== 'all' ? filters.status : null;
+  const severity = filters.severity && filters.severity !== 'all' ? filters.severity : null;
+  const search = filters.search?.trim() || '';
+
+  if (activeEngine === 'neon-postgresql' && pool) {
+    const conditions: string[] = ['user_id = $1'];
+    const params: unknown[] = [userId];
+
+    if (status) {
+      params.push(status);
+      conditions.push(`status = $${params.length}`);
+    }
+    if (severity) {
+      params.push(severity);
+      conditions.push(`severity = $${params.length}`);
+    }
+    if (search) {
+      params.push(`%${search}%`);
+      conditions.push(
+        `(title ILIKE $${params.length} OR affected_asset ILIKE $${params.length} OR description ILIKE $${params.length})`
+      );
+    }
+
+    const res = await pool.query(
+      `SELECT * FROM incidents WHERE ${conditions.join(' AND ')} ORDER BY updated_at DESC LIMIT 100`,
+      params
+    );
+    return res.rows.map((r) => mapIncidentRow(r));
+  }
+
+  if (activeEngine === 'local-sqlite' && sqliteDb) {
+    const conditions: string[] = ['user_id = ?'];
+    const params: Array<string> = [userId];
+
+    if (status) {
+      conditions.push('status = ?');
+      params.push(status);
+    }
+    if (severity) {
+      conditions.push('severity = ?');
+      params.push(severity);
+    }
+    if (search) {
+      const like = `%${search.toLowerCase()}%`;
+      conditions.push(
+        '(LOWER(title) LIKE ? OR LOWER(affected_asset) LIKE ? OR LOWER(description) LIKE ?)'
+      );
+      params.push(like, like, like);
+    }
+
+    const rows = sqliteDb
+      .prepare(`SELECT * FROM incidents WHERE ${conditions.join(' AND ')} ORDER BY updated_at DESC LIMIT 100`)
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => mapIncidentRow(r));
+  }
+
+  return [];
+}
+
+export async function getUserIncidentById(incidentId: string, userId: string): Promise<IncidentRecord | null> {
+  if (activeEngine === 'neon-postgresql' && pool) {
+    const res = await pool.query('SELECT * FROM incidents WHERE id = $1 AND user_id = $2', [incidentId, userId]);
+    if (res.rows.length === 0) return null;
+    return mapIncidentRow(res.rows[0]);
+  }
+
+  if (activeEngine === 'local-sqlite' && sqliteDb) {
+    const row = sqliteDb
+      .prepare('SELECT * FROM incidents WHERE id = ? AND user_id = ?')
+      .get(incidentId, userId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return mapIncidentRow(row);
+  }
+
+  return null;
+}
+
+export async function createIncidentRecord(incident: IncidentRecord): Promise<IncidentRecord> {
+  if (activeEngine === 'neon-postgresql' && pool) {
+    const res = await pool.query(
+      `INSERT INTO incidents (
+        id, user_id, title, category, severity, status, occurred_at, affected_asset,
+        description, evidence_notes, evidence_files, completed_steps, timeline, created_at, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+      RETURNING *`,
+      [
+        incident.id,
+        incident.userId,
+        incident.title,
+        incident.category,
+        incident.severity,
+        incident.status,
+        incident.occurredAt,
+        incident.affectedAsset,
+        incident.description,
+        incident.evidenceNotes,
+        JSON.stringify(incident.evidenceFiles),
+        JSON.stringify(incident.completedSteps),
+        JSON.stringify(incident.timeline),
+        new Date(incident.createdAt),
+        new Date(incident.updatedAt),
+      ]
+    );
+    return mapIncidentRow(res.rows[0]);
+  }
+
+  if (activeEngine === 'local-sqlite' && sqliteDb) {
+    sqliteDb
+      .prepare(
+        `INSERT INTO incidents (
+          id, user_id, title, category, severity, status, occurred_at, affected_asset,
+          description, evidence_notes, evidence_files, completed_steps, timeline, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        incident.id,
+        incident.userId,
+        incident.title,
+        incident.category,
+        incident.severity,
+        incident.status,
+        incident.occurredAt,
+        incident.affectedAsset,
+        incident.description,
+        incident.evidenceNotes,
+        JSON.stringify(incident.evidenceFiles),
+        JSON.stringify(incident.completedSteps),
+        JSON.stringify(incident.timeline),
+        incident.createdAt,
+        incident.updatedAt
+      );
+    return incident;
+  }
+
+  throw new Error('Database is unavailable.');
+}
+
+export async function updateIncidentRecord(
+  incidentId: string,
+  userId: string,
+  updates: Partial<
+    Pick<
+      IncidentRecord,
+      'severity' | 'status' | 'evidenceNotes' | 'evidenceFiles' | 'completedSteps' | 'timeline'
+    >
+  >
+): Promise<IncidentRecord | null> {
+  const existing = await getUserIncidentById(incidentId, userId);
+  if (!existing) return null;
+
+  const merged: IncidentRecord = {
+    ...existing,
+    ...updates,
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (activeEngine === 'neon-postgresql' && pool) {
+    const res = await pool.query(
+      `UPDATE incidents
+       SET severity = $1,
+           status = $2,
+           evidence_notes = $3,
+           evidence_files = $4,
+           completed_steps = $5,
+           timeline = $6,
+           updated_at = $7
+       WHERE id = $8 AND user_id = $9
+       RETURNING *`,
+      [
+        merged.severity,
+        merged.status,
+        merged.evidenceNotes,
+        JSON.stringify(merged.evidenceFiles),
+        JSON.stringify(merged.completedSteps),
+        JSON.stringify(merged.timeline),
+        new Date(merged.updatedAt),
+        incidentId,
+        userId,
+      ]
+    );
+    if (res.rows.length === 0) return null;
+    return mapIncidentRow(res.rows[0]);
+  }
+
+  if (activeEngine === 'local-sqlite' && sqliteDb) {
+    const info = sqliteDb
+      .prepare(
+        `UPDATE incidents
+         SET severity = ?,
+             status = ?,
+             evidence_notes = ?,
+             evidence_files = ?,
+             completed_steps = ?,
+             timeline = ?,
+             updated_at = ?
+         WHERE id = ? AND user_id = ?`
+      )
+      .run(
+        merged.severity,
+        merged.status,
+        merged.evidenceNotes,
+        JSON.stringify(merged.evidenceFiles),
+        JSON.stringify(merged.completedSteps),
+        JSON.stringify(merged.timeline),
+        merged.updatedAt,
+        incidentId,
+        userId
+      );
+    if (Number(info.changes) === 0) return null;
+    return merged;
+  }
+
+  throw new Error('Database is unavailable.');
+}
+
+export async function deleteIncidentRecord(incidentId: string, userId: string): Promise<boolean> {
+  if (activeEngine === 'neon-postgresql' && pool) {
+    const res = await pool.query('DELETE FROM incidents WHERE id = $1 AND user_id = $2 RETURNING id', [
+      incidentId,
+      userId,
+    ]);
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  if (activeEngine === 'local-sqlite' && sqliteDb) {
+    const info = sqliteDb
+      .prepare('DELETE FROM incidents WHERE id = ? AND user_id = ?')
+      .run(incidentId, userId);
+    return Number(info.changes) > 0;
+  }
+
+  return false;
+}
+
+// ============================================================================
+// Cyber Awareness Progress Persistence
+// ============================================================================
+
+export async function getUserAwarenessProgress(userId: string): Promise<AwarenessProgressState> {
+  if (activeEngine === 'neon-postgresql' && pool) {
+    const res = await pool.query(
+      'SELECT completed_topics, quiz_results, completed_scenarios, updated_at FROM awareness_progress WHERE user_id = $1',
+      [userId]
+    );
+    const row = res.rows[0];
+    if (!row) {
+      return { completedTopicIds: [], quizResults: {}, completedScenarioIds: [] };
+    }
+    return {
+      completedTopicIds: (row.completed_topics as AwarenessProgressState['completedTopicIds']) || [],
+      quizResults: (row.quiz_results as AwarenessProgressState['quizResults']) || {},
+      completedScenarioIds: (row.completed_scenarios as string[]) || [],
+      updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : undefined,
+    };
+  }
+
+  if (activeEngine === 'local-sqlite' && sqliteDb) {
+    const row = sqliteDb
+      .prepare('SELECT completed_topics, quiz_results, completed_scenarios, updated_at FROM awareness_progress WHERE user_id = ?')
+      .get(userId) as
+      | {
+          completed_topics?: string;
+          quiz_results?: string;
+          completed_scenarios?: string;
+          updated_at?: string;
+        }
+      | undefined;
+    if (!row) {
+      return { completedTopicIds: [], quizResults: {}, completedScenarioIds: [] };
+    }
+    return {
+      completedTopicIds: parseJsonField(row.completed_topics, []),
+      quizResults: parseJsonField(row.quiz_results, {}),
+      completedScenarioIds: parseJsonField(row.completed_scenarios, []),
+      updatedAt: row.updated_at,
+    };
+  }
+
+  return { completedTopicIds: [], quizResults: {}, completedScenarioIds: [] };
+}
+
+export async function saveUserAwarenessProgress(
+  userId: string,
+  progress: AwarenessProgressState
+): Promise<AwarenessProgressState> {
+  const now = new Date().toISOString();
+
+  if (activeEngine === 'neon-postgresql' && pool) {
+    await pool.query(
+      `INSERT INTO awareness_progress (user_id, completed_topics, quiz_results, completed_scenarios, updated_at)
+       VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)
+       ON CONFLICT (user_id)
+       DO UPDATE SET
+         completed_topics = EXCLUDED.completed_topics,
+         quiz_results = EXCLUDED.quiz_results,
+         completed_scenarios = EXCLUDED.completed_scenarios,
+         updated_at = CURRENT_TIMESTAMP`,
+      [
+        userId,
+        JSON.stringify(progress.completedTopicIds),
+        JSON.stringify(progress.quizResults),
+        JSON.stringify(progress.completedScenarioIds),
+      ]
+    );
+    return { ...progress, updatedAt: now };
+  }
+
+  if (activeEngine === 'local-sqlite' && sqliteDb) {
+    sqliteDb
+      .prepare(
+        `INSERT INTO awareness_progress (user_id, completed_topics, quiz_results, completed_scenarios, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (user_id)
+         DO UPDATE SET
+           completed_topics = excluded.completed_topics,
+           quiz_results = excluded.quiz_results,
+           completed_scenarios = excluded.completed_scenarios,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        userId,
+        JSON.stringify(progress.completedTopicIds),
+        JSON.stringify(progress.quizResults),
+        JSON.stringify(progress.completedScenarioIds),
+        now
+      );
+    return { ...progress, updatedAt: now };
+  }
+
+  throw new Error('Database is unavailable.');
 }

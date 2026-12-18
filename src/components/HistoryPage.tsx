@@ -336,6 +336,14 @@ export const HistoryPage: React.FC<HistoryPageProps> = ({
                       minute: '2-digit',
                     })}
                   </span>
+                  {typeof item.riskScore === 'number' && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono font-semibold text-[#38291F] dark:text-[#F5EFE4] tabular-nums">
+                        Score {item.riskScore}/100 ({item.riskCategory || 'Evaluated'})
+                      </span>
+                    </>
+                  )}
                 </div>
 
                 <VerdictBadge verdict={item.verdict} size="sm" />

@@ -1,9 +1,17 @@
 import crypto from 'node:crypto';
 import type { ScanResultPayload, SecurityCheckItem } from '../types/index.ts';
-import { normalizeAndValidateUrl, assertPublicHostname, inspectSafeRedirects } from '../security/validation.ts';
+import {
+  assertPublicHostname,
+  checkHttpToHttpsRedirect,
+  inspectSafeRedirects,
+  normalizeAndValidateUrl,
+  type SafeRedirectSummary,
+} from '../security/validation.ts';
 import { checkUrlProviders } from '../providers/index.ts';
 import { evaluateRisk } from './riskEngine.ts';
 import { generateConsumerExplanation } from './geminiExplainer.ts';
+import { inspectTlsCertificate, type CertInfo } from './domainInspector.ts';
+import { buildWebsiteSecurityAnalysis } from './websiteSecurityAnalyzer.ts';
 
 const KNOWN_SHORTENERS = new Set([
   'bit.ly', 'tinyurl.com', 't.co', 'goo.gl', 'ow.ly', 'is.gd',
@@ -80,6 +88,17 @@ export async function scanUrl(rawUrl: string): Promise<ScanResultPayload> {
       timestamp: new Date().toISOString(),
       verdict: 'UNABLE TO VERIFY',
       riskLevel: 'unknown',
+      riskScore: null,
+      riskCategory: 'Unable to Verify',
+      scoreBreakdown: {
+        passedCount: 0,
+        warningCount: 0,
+        failedCount: 1,
+        notCheckedCount: 0,
+        coverageNote: 'Only valid HTTP and HTTPS links can be checked.',
+        formulaNote: 'No risk score calculated because the link format was invalid.',
+        evidence: [],
+      },
       verdictDescription: norm.error || 'The entered web address is invalid.',
       explanation: {
         overallAssessment: norm.error || 'The address you provided does not appear to be a valid website link.',
@@ -237,13 +256,16 @@ export async function scanUrl(rawUrl: string): Promise<ScanResultPayload> {
     }
   }
 
-  // 8. Safe Redirect Inspection (SSRF-validated per hop)
+  // 8. Safe Redirect + Header/Cookie/TLS Inspection (SSRF-validated per hop)
   let finalDestinationUrl = norm.normalizedUrl;
   let finalDestinationHost = norm.hostname;
   let redirectCount = 0;
+  let redirectSummary: SafeRedirectSummary | undefined;
+  let certInfo: CertInfo | undefined;
+  let httpRedirectsToHttps: 'yes' | 'no' | 'not_checked' = 'not_checked';
 
   if (!ssrfBlocked && resolvedIps.length > 0) {
-    const redirectSummary = await inspectSafeRedirects(norm.normalizedUrl);
+    redirectSummary = await inspectSafeRedirects(norm.normalizedUrl);
     redirectCount = redirectSummary.redirectCount;
     finalDestinationUrl = redirectSummary.finalUrl;
     finalDestinationHost = redirectSummary.finalHostname || norm.hostname;
@@ -256,53 +278,134 @@ export async function scanUrl(rawUrl: string): Promise<ScanResultPayload> {
         evidenceType: 'verification',
         summary: `The link attempted to redirect to an unsafe or restricted destination (${redirectSummary.blockedReason}).`,
       });
-    } else if (redirectSummary.httpDowngrade) {
-      checks.push({
-        id: 'redirect_http_downgrade',
-        title: 'Insecure Redirect Downgrade',
-        status: 'warning',
-        evidenceType: 'heuristic',
-        summary: 'This link starts on HTTPS but redirects to an unencrypted HTTP destination.',
-      });
-    } else if (redirectSummary.crossDomainRedirect) {
-      const sanitizedFinal = normalizeAndValidateUrl(redirectSummary.finalUrl).sanitizedUrl || finalDestinationHost;
-      checks.push({
-        id: 'cross_domain_redirect',
-        title: 'Cross-Domain Redirect Detected',
-        status: 'warning',
-        evidenceType: 'heuristic',
-        summary: `This link redirects away from "${norm.hostname}" to a different destination (${sanitizedFinal}).`,
-      });
-    } else if (redirectCount > 0) {
-      checks.push({
-        id: 'redirect_same_domain',
-        title: 'Redirect Behavior Checked',
-        status: 'passed',
-        evidenceType: 'verification',
-        summary: `Followed ${redirectCount} safe redirect${redirectCount > 1 ? 's' : ''} within the same domain.`,
-      });
+    } else {
+      if (redirectSummary.httpDowngrade) {
+        checks.push({
+          id: 'redirect_http_downgrade',
+          title: 'Insecure Redirect Downgrade',
+          status: 'warning',
+          evidenceType: 'heuristic',
+          summary: 'This link starts on HTTPS but redirects to an unencrypted HTTP destination.',
+        });
+      } else if (redirectSummary.crossDomainRedirect) {
+        const sanitizedFinal = normalizeAndValidateUrl(redirectSummary.finalUrl).sanitizedUrl || finalDestinationHost;
+        checks.push({
+          id: 'cross_domain_redirect',
+          title: 'Cross-Domain Redirect Detected',
+          status: 'warning',
+          evidenceType: 'heuristic',
+          summary: `This link redirects away from "${norm.hostname}" to a different destination (${sanitizedFinal}).`,
+        });
+      } else if (redirectCount > 0) {
+        checks.push({
+          id: 'redirect_same_domain',
+          title: 'Redirect Behavior Checked',
+          status: 'passed',
+          evidenceType: 'verification',
+          summary: `Followed ${redirectCount} safe redirect${redirectCount > 1 ? 's' : ''} within the same domain.`,
+        });
+      }
+
+      // Inspect TLS cert on destination host when final destination is HTTPS
+      let finalIsHttps = false;
+      try {
+        finalIsHttps = new URL(finalDestinationUrl).protocol === 'https:';
+      } catch {
+        finalIsHttps = norm.protocol === 'https:';
+      }
+
+      if (finalIsHttps && (!norm.port || norm.port === '443')) {
+        try {
+          const destIps =
+            finalDestinationHost === norm.hostname ? resolvedIps : await assertPublicHostname(finalDestinationHost);
+          const [tlsRes, httpUpRes] = await Promise.all([
+            inspectTlsCertificate(finalDestinationHost, destIps[0]),
+            norm.hasIpHostname ? Promise.resolve<'not_checked'>('not_checked') : checkHttpToHttpsRedirect(finalDestinationHost),
+          ]);
+          certInfo = tlsRes;
+          httpRedirectsToHttps = httpUpRes;
+
+          if (!certInfo.valid && certInfo.error) {
+            checks.push({
+              id: 'tls_invalid',
+              title: 'HTTPS / TLS Certificate Warning',
+              status: 'warning',
+              evidenceType: 'verification',
+              summary: `${certInfo.error} Do not enter passwords on sites with broken or untrusted certificates.`,
+            });
+          } else if (certInfo.valid) {
+            checks.push({
+              id: 'tls_valid',
+              title: 'Valid HTTPS / TLS Certificate',
+              status: 'passed',
+              evidenceType: 'verification',
+              summary: `Certificate issued by ${certInfo.issuer} (valid for ${certInfo.daysRemaining} days).`,
+            });
+          }
+        } catch {
+          // Non-fatal if destination TLS probe fails after redirect
+        }
+      }
     }
   }
 
   // 9. Query Threat Intelligence Providers (URL + Final Destination if redirected)
-  let providerResults = await checkUrlProviders(norm.normalizedUrl, norm.hostname);
-  if (finalDestinationUrl !== norm.normalizedUrl && !ssrfBlocked) {
+  let providerResults = ssrfBlocked ? [] : await checkUrlProviders(norm.normalizedUrl, norm.hostname);
+  if (!ssrfBlocked && finalDestinationUrl !== norm.normalizedUrl && !redirectSummary?.blockedReason) {
     const destResults = await checkUrlProviders(finalDestinationUrl, finalDestinationHost);
     providerResults = [...providerResults, ...destResults];
   }
 
-  summarizeThreatProviders(providerResults, checks);
+  if (!ssrfBlocked) {
+    summarizeThreatProviders(providerResults, checks);
+  }
 
-  // 10. Risk Evaluation (4 Categories)
+  // 10. Build Website Security Analysis (Headers, Cookies, TLS, Mixed Content) when public host was inspected
+  let websiteSecurity;
+  if (!ssrfBlocked && resolvedIps.length > 0 && !redirectSummary?.blockedReason) {
+    let finalProtocolIsHttps = norm.protocol === 'https:';
+    try {
+      finalProtocolIsHttps = new URL(finalDestinationUrl).protocol === 'https:';
+    } catch {
+      // keep initial
+    }
+
+    const built = buildWebsiteSecurityAnalysis({
+      targetHost: finalDestinationHost,
+      inspectedUrl: normalizeAndValidateUrl(finalDestinationUrl).sanitizedUrl || norm.sanitizedUrl,
+      isHttps: finalProtocolIsHttps,
+      certInfo,
+      httpRedirectsToHttps,
+      redirectSummary,
+      dnsSignals: {
+        resolvedIpCount: resolvedIps.length,
+        primaryIp: resolvedIps[0],
+        mxRecordsCount: 0,
+        nsCount: 0,
+        hasSpfRecord: false,
+        hasDmarcRecord: false,
+        redirectCount,
+        crossDomainRedirect: Boolean(redirectSummary?.crossDomainRedirect),
+        httpDowngrade: Boolean(redirectSummary?.httpDowngrade),
+        finalDestinationHost: finalDestinationHost !== norm.hostname ? finalDestinationHost : undefined,
+      },
+      providers: providerResults,
+    });
+    websiteSecurity = built.analysis;
+    checks.push(...built.additionalChecks);
+  }
+
+  // 11. Unified Weighted Risk Evaluation
   const evaluation = evaluateRisk({
     providers: providerResults,
     checks,
     targetType: 'url',
     targetIdentifier: norm.hostname,
-    requireExternalVerification: true,
+    requireExternalVerification: !ssrfBlocked,
+    websiteSecurity,
   });
 
-  // 11. Consumer-Friendly Explanation (Gemini or deterministic fallback)
+  // 12. Consumer-Friendly Explanation
   const finalExplanation = await generateConsumerExplanation(
     'URL',
     norm.sanitizedUrl,
@@ -319,10 +422,14 @@ export async function scanUrl(rawUrl: string): Promise<ScanResultPayload> {
     timestamp: new Date().toISOString(),
     verdict: evaluation.verdict,
     riskLevel: evaluation.riskLevel,
+    riskScore: evaluation.riskScore,
+    riskCategory: evaluation.riskCategory,
+    scoreBreakdown: evaluation.scoreBreakdown,
     verdictDescription: evaluation.verdictDescription,
     explanation: finalExplanation,
     checks,
     verificationSummary: evaluation.verificationSummary,
+    websiteSecurity,
     metadata: {
       hostname: norm.hostname,
       protocol: norm.protocol,

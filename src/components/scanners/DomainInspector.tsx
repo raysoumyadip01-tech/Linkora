@@ -57,7 +57,7 @@ export const DomainInspector: React.FC<DomainInspectorProps> = ({ onScanComplete
           Website & Domain Inspector
         </h2>
         <p className="text-sm text-[#6F5A4B] dark:text-[#B8A596] max-w-md mx-auto">
-          Inspect domain age, DNS records, HTTPS certificates, and hosting reputation.
+          Inspect HTTPS/TLS encryption, HTTP security headers, cookie attributes, DNS records, and hosting reputation.
         </p>
       </div>
 

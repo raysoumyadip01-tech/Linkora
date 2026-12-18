@@ -82,6 +82,17 @@ scanRouter.post('/qr-target', scanRateLimit, async (req, res) => {
         timestamp: new Date().toISOString(),
         verdict: 'LIKELY SAFE',
         riskLevel: 'low',
+        riskScore: 0,
+        riskCategory: 'Low Risk',
+        scoreBreakdown: {
+          passedCount: 1,
+          warningCount: 0,
+          failedCount: 0,
+          notCheckedCount: 0,
+          formulaNote:
+            'Non-web QR payload inspected structurally. Website HTTP header and threat URL checks only apply when a QR code contains a web link.',
+          evidence: [],
+        },
         verdictDescription: 'This QR code contains non-web text rather than a website link.',
         explanation: {
           overallAssessment: isWifi

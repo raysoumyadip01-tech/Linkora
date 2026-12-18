@@ -1,11 +1,18 @@
 import crypto from 'node:crypto';
 import tls from 'node:tls';
+import net from 'node:net';
 import dns from 'node:dns/promises';
 import type { ScanResultPayload, SecurityCheckItem } from '../types/index.ts';
-import { assertPublicHostname, inspectSafeRedirects } from '../security/validation.ts';
+import {
+  assertPublicHostname,
+  checkHttpToHttpsRedirect,
+  inspectSafeRedirects,
+  isPrivateOrReservedIP,
+} from '../security/validation.ts';
 import { checkDomainProviders } from '../providers/index.ts';
 import { evaluateRisk } from './riskEngine.ts';
 import { generateConsumerExplanation } from './geminiExplainer.ts';
+import { buildWebsiteSecurityAnalysis } from './websiteSecurityAnalyzer.ts';
 
 const TARGETED_BRANDS = [
   'paypal', 'apple', 'microsoft', 'google', 'netflix', 'amazon',
@@ -31,6 +38,8 @@ export async function inspectTlsCertificate(hostname: string, targetIp: string):
       valid: true,
       issuer: 'Test Authority',
       subject: hostname,
+      validFrom: '2026-01-01T00:00:00Z',
+      validTo: '2027-01-01T00:00:00Z',
       daysRemaining: 90,
     };
   }
@@ -42,6 +51,8 @@ export async function inspectTlsCertificate(hostname: string, targetIp: string):
         servername: hostname,
         port: 443,
         timeout: 5000,
+        // Read peer certificate properties even if untrusted so we can accurately report *why* validation failed,
+        // while strictly honoring `socket.authorized` for `valid`.
         rejectUnauthorized: false,
       },
       () => {
@@ -75,7 +86,11 @@ export async function inspectTlsCertificate(hostname: string, targetIp: string):
             validFrom: cert.valid_from,
             validTo: cert.valid_to,
             daysRemaining,
-            error: !authorized ? authorizationError || 'Certificate trust validation failed' : undefined,
+            error: !authorized
+              ? authorizationError || 'Certificate trust validation failed.'
+              : daysRemaining <= 0
+              ? 'TLS certificate has expired.'
+              : undefined,
           });
         } catch (e) {
           resolve({
@@ -122,7 +137,7 @@ export async function queryRdap(domain: string): Promise<{
     const resp = await fetch(`https://rdap.org/domain/${encodeURIComponent(domain)}`, {
       headers: {
         'Accept': 'application/rdap+json, application/json',
-        'User-Agent': 'PhishGuard-AI/1.0',
+        'User-Agent': 'Linkora-Security-Inspector/1.0',
       },
       signal: controller.signal,
     });
@@ -163,7 +178,52 @@ export async function inspectDomain(rawDomain: string): Promise<ScanResultPayloa
   let cleanHost = rawDomain.trim().toLowerCase();
   cleanHost = cleanHost.replace(/^https?:\/\//i, '').split('/')[0].split('?')[0].split(':')[0];
 
-  if (!cleanHost || !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(cleanHost)) {
+  if (cleanHost === 'localhost' || (net.isIP(cleanHost) && isPrivateOrReservedIP(cleanHost))) {
+    const restrictedChecks: SecurityCheckItem[] = [
+      {
+        id: 'ssrf_restriction',
+        title: 'Restricted Network Address Blocked',
+        status: 'failed',
+        evidenceType: 'verification',
+        summary: 'Local, loopback, and private network addresses cannot be scanned externally.',
+      },
+    ];
+    const evaluation = evaluateRisk({
+      providers: [],
+      checks: restrictedChecks,
+      targetType: 'domain',
+      targetIdentifier: cleanHost,
+      requireExternalVerification: false,
+    });
+    return {
+      id: crypto.randomUUID(),
+      scanType: 'domain',
+      sanitizedInput: cleanHost,
+      timestamp: new Date().toISOString(),
+      verdict: 'MALICIOUS',
+      riskLevel: 'critical',
+      riskScore: evaluation.riskScore,
+      riskCategory: evaluation.riskCategory,
+      scoreBreakdown: evaluation.scoreBreakdown,
+      verdictDescription: 'Target points to a private or restricted network address.',
+      explanation: {
+        overallAssessment: `The target "${cleanHost}" points to a restricted or internal network address.`,
+        mainFindings: ['Verification Check: Local, loopback, and private network addresses are restricted.'],
+        whyProduced: 'Public websites should never direct users to internal or loopback network addresses.',
+        recommendedAction: 'Do not interact with links pointing to local or restricted addresses.',
+        verificationLimitations: 'External reputation checks were skipped because restricted internal addresses cannot be queried externally.',
+      },
+      checks: restrictedChecks,
+      verificationSummary: {
+        completedChecks: 0,
+        unavailableChecks: 0,
+        confirmedThreats: 1,
+      },
+      metadata: { cleanHost },
+    };
+  }
+
+  if (!cleanHost || (!net.isIP(cleanHost) && !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(cleanHost))) {
     return {
       id: crypto.randomUUID(),
       scanType: 'domain',
@@ -171,6 +231,17 @@ export async function inspectDomain(rawDomain: string): Promise<ScanResultPayloa
       timestamp: new Date().toISOString(),
       verdict: 'UNABLE TO VERIFY',
       riskLevel: 'unknown',
+      riskScore: null,
+      riskCategory: 'Unable to Verify',
+      scoreBreakdown: {
+        passedCount: 0,
+        warningCount: 0,
+        failedCount: 1,
+        notCheckedCount: 0,
+        coverageNote: 'Input was not a valid domain name, so external checks did not run.',
+        formulaNote: 'Score could not be calculated for an invalid domain syntax.',
+        evidence: [],
+      },
       verdictDescription: 'Please enter a valid website domain name (for example, example.com).',
       explanation: {
         overallAssessment: 'The entered domain name could not be parsed as a valid website hostname.',
@@ -207,6 +278,8 @@ export async function inspectDomain(rawDomain: string): Promise<ScanResultPayloa
       status: 'warning',
       evidenceType: 'heuristic',
       summary: `The domain "${cleanHost}" contains encoded international characters that can be used to imitate well-known brands.`,
+      whyItMatters: 'Lookalike characters can make a fake domain resemble a trusted brand at a glance.',
+      recommendation: 'Verify the domain character-by-character before entering credentials.',
     });
   }
 
@@ -219,6 +292,7 @@ export async function inspectDomain(rawDomain: string): Promise<ScanResultPayloa
       status: 'warning',
       evidenceType: 'heuristic',
       summary: `The domain contains unusual structure (${labels.length} labels, ${hyphenCount} hyphens), which is frequently seen on impersonation domains.`,
+      whyItMatters: 'Legitimate organizations rarely register deeply nested or heavily hyphenated primary domains.',
     });
   }
 
@@ -236,6 +310,8 @@ export async function inspectDomain(rawDomain: string): Promise<ScanResultPayloa
           status: 'warning',
           evidenceType: 'heuristic',
           summary: `The domain references "${brand}" outside an authentic "${brand}" domain ("${rootDomain}").`,
+          whyItMatters: 'Impersonation sites frequently embed well-known brand names inside unrelated domains.',
+          recommendation: `Navigate directly to the official ${brand} website via a trusted bookmark instead.`,
         });
         break;
       }
@@ -258,6 +334,23 @@ export async function inspectDomain(rawDomain: string): Promise<ScanResultPayloa
     const isRestricted = message.includes('restricted') || message.includes('private') || message.includes('Local');
 
     if (isRestricted) {
+      const restrictedChecks: SecurityCheckItem[] = [
+        {
+          id: 'ssrf_restriction',
+          title: 'Restricted Network Address Blocked',
+          status: 'failed',
+          evidenceType: 'verification',
+          summary: message,
+        },
+      ];
+      const evaluation = evaluateRisk({
+        providers: [],
+        checks: restrictedChecks,
+        targetType: 'domain',
+        targetIdentifier: cleanHost,
+        requireExternalVerification: false,
+      });
+
       return {
         id: crypto.randomUUID(),
         scanType: 'domain',
@@ -265,6 +358,9 @@ export async function inspectDomain(rawDomain: string): Promise<ScanResultPayloa
         timestamp: new Date().toISOString(),
         verdict: 'MALICIOUS',
         riskLevel: 'critical',
+        riskScore: evaluation.riskScore,
+        riskCategory: evaluation.riskCategory,
+        scoreBreakdown: evaluation.scoreBreakdown,
         verdictDescription: 'Domain targets a private or restricted network address.',
         explanation: {
           overallAssessment: `The target "${cleanHost}" points to a restricted or internal network address.`,
@@ -273,15 +369,7 @@ export async function inspectDomain(rawDomain: string): Promise<ScanResultPayloa
           recommendedAction: 'Do not interact with links pointing to local or restricted addresses.',
           verificationLimitations: 'External reputation checks were skipped because restricted internal addresses cannot be queried externally.',
         },
-        checks: [
-          {
-            id: 'ssrf_restriction',
-            title: 'Restricted Network Address Blocked',
-            status: 'failed',
-            evidenceType: 'verification',
-            summary: message,
-          },
-        ],
+        checks: restrictedChecks,
         verificationSummary: {
           completedChecks: 0,
           unavailableChecks: 0,
@@ -315,11 +403,14 @@ export async function inspectDomain(rawDomain: string): Promise<ScanResultPayloa
         timestamp: new Date().toISOString(),
         verdict: evaluation.verdict,
         riskLevel: evaluation.riskLevel,
+        riskScore: evaluation.riskScore,
+        riskCategory: evaluation.riskCategory,
+        scoreBreakdown: evaluation.scoreBreakdown,
         verdictDescription: evaluation.verdictDescription,
         explanation: {
           ...evaluation.explanation,
           verificationLimitations:
-            'Active public DNS records could not be resolved, so TLS certificate and live external reputation checks could not be completed.',
+            'Active public DNS records could not be resolved, so TLS certificate, HTTP headers, and live external reputation checks could not be completed.',
         },
         checks,
         verificationSummary: evaluation.verificationSummary,
@@ -334,6 +425,17 @@ export async function inspectDomain(rawDomain: string): Promise<ScanResultPayloa
       timestamp: new Date().toISOString(),
       verdict: 'UNABLE TO VERIFY',
       riskLevel: 'unknown',
+      riskScore: null,
+      riskCategory: 'Unable to Verify',
+      scoreBreakdown: {
+        passedCount: 0,
+        warningCount: 0,
+        failedCount: 0,
+        notCheckedCount: 1,
+        coverageNote: 'Active public DNS records could not be resolved, so website inspection did not run.',
+        formulaNote: 'No risk score calculated because no public server could be reached.',
+        evidence: [],
+      },
       verdictDescription: 'Domain inspection could not resolve active public DNS records.',
       explanation: {
         overallAssessment: `We could not resolve "${cleanHost}" to an active public server.`,
@@ -403,8 +505,15 @@ export async function inspectDomain(rawDomain: string): Promise<ScanResultPayloa
     }
   }
 
-  // 4. TLS Certificate Inspection
-  const certInfo = await inspectTlsCertificate(cleanHost, resolvedIps[0]);
+  // 4. Parallel Website Inspection: TLS Certificate, Redirect/HTTP Headers/Cookies, HTTP->HTTPS check, RDAP, Threat Intel
+  const [certInfo, redirectSummary, httpRedirectsToHttps, rdap, providerResults] = await Promise.all([
+    inspectTlsCertificate(cleanHost, resolvedIps[0]),
+    inspectSafeRedirects(`https://${cleanHost}`),
+    checkHttpToHttpsRedirect(cleanHost),
+    queryRdap(cleanHost),
+    checkDomainProviders(cleanHost, resolvedIps),
+  ]);
+
   if (certInfo.valid) {
     checks.push({
       id: 'tls_valid',
@@ -420,11 +529,11 @@ export async function inspectDomain(rawDomain: string): Promise<ScanResultPayloa
       status: 'warning',
       evidenceType: 'verification',
       summary: `${certInfo.error} Do not enter passwords on sites with broken or untrusted certificates.`,
+      whyItMatters: 'An invalid or untrusted certificate prevents your browser from verifying the website owner.',
+      recommendation: 'Avoid signing in until the site serves a trusted, unexpired TLS certificate.',
     });
   }
 
-  // 5. Safe Redirect Behavior Inspection
-  const redirectSummary = await inspectSafeRedirects(`https://${cleanHost}`);
   if (redirectSummary.blockedReason) {
     checks.push({
       id: 'domain_redirect_blocked',
@@ -440,6 +549,7 @@ export async function inspectDomain(rawDomain: string): Promise<ScanResultPayloa
       status: 'warning',
       evidenceType: 'heuristic',
       summary: 'The website redirects from encrypted HTTPS down to unencrypted HTTP.',
+      whyItMatters: 'Downgrading from HTTPS strips encryption from subsequent page loads.',
     });
   } else if (redirectSummary.crossDomainRedirect) {
     checks.push({
@@ -451,8 +561,6 @@ export async function inspectDomain(rawDomain: string): Promise<ScanResultPayloa
     });
   }
 
-  // 6. RDAP / Domain Age Check
-  const rdap = await queryRdap(cleanHost);
   if (rdap.ageDays !== undefined) {
     if (rdap.ageDays < 30) {
       checks.push({
@@ -475,8 +583,7 @@ export async function inspectDomain(rawDomain: string): Promise<ScanResultPayloa
     }
   }
 
-  // 7. Threat Intelligence & Hosting IP Reputation (Web Risk, VirusTotal Domain, URLhaus Host, AbuseIPDB Public IP)
-  const providerResults = await checkDomainProviders(cleanHost, resolvedIps);
+  // Threat Intelligence Summary Check
   const malicious = providerResults.filter((p) => p.status === 'malicious');
   const suspicious = providerResults.filter((p) => p.status === 'suspicious');
   const clean = providerResults.filter((p) => p.status === 'clean');
@@ -520,13 +627,45 @@ export async function inspectDomain(rawDomain: string): Promise<ScanResultPayloa
     });
   }
 
-  // 8. Risk Evaluation
+  // 5. Website Security Analysis (HTTPS/TLS, 7 HTTP Headers, Cookies, Mixed Content, DNS & Threat Intel)
+  const effectiveIsHttps = !redirectSummary.httpDowngrade && (certInfo.valid || Boolean(redirectSummary.tlsVerifiedOnFetch));
+  const { analysis: websiteSecurity, additionalChecks } = buildWebsiteSecurityAnalysis({
+    targetHost: cleanHost,
+    inspectedUrl: redirectSummary.finalUrl || `https://${cleanHost}`,
+    isHttps: effectiveIsHttps,
+    certInfo,
+    httpRedirectsToHttps,
+    redirectSummary,
+    dnsSignals: {
+      resolvedIpCount: resolvedIps.length,
+      primaryIp: resolvedIps[0],
+      mxRecordsCount,
+      nsCount,
+      hasSpfRecord,
+      hasDmarcRecord,
+      domainAgeDays: rdap.ageDays,
+      registrationDate: rdap.registrationDate,
+      redirectCount: redirectSummary.redirectCount,
+      crossDomainRedirect: redirectSummary.crossDomainRedirect,
+      httpDowngrade: redirectSummary.httpDowngrade,
+      finalDestinationHost:
+        redirectSummary.finalHostname && redirectSummary.finalHostname !== cleanHost
+          ? redirectSummary.finalHostname
+          : undefined,
+    },
+    providers: providerResults,
+  });
+
+  checks.push(...additionalChecks);
+
+  // 6. Weighted Risk Scoring & Evaluation
   const evaluation = evaluateRisk({
     providers: providerResults,
     checks,
     targetType: 'domain',
     targetIdentifier: cleanHost,
     requireExternalVerification: true,
+    websiteSecurity,
   });
 
   const finalExplanation = await generateConsumerExplanation(
@@ -545,10 +684,14 @@ export async function inspectDomain(rawDomain: string): Promise<ScanResultPayloa
     timestamp: new Date().toISOString(),
     verdict: evaluation.verdict,
     riskLevel: evaluation.riskLevel,
+    riskScore: evaluation.riskScore,
+    riskCategory: evaluation.riskCategory,
+    scoreBreakdown: evaluation.scoreBreakdown,
     verdictDescription: evaluation.verdictDescription,
     explanation: finalExplanation,
     checks,
     verificationSummary: evaluation.verificationSummary,
+    websiteSecurity,
     metadata: {
       cleanHost,
       resolvedIpCount: resolvedIps.length,

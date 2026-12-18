@@ -1,12 +1,17 @@
 import { describe, it, expect } from 'vitest';
-import { isPrivateOrReservedIP, normalizeAndValidateUrl } from '../server/security/validation.ts';
+import {
+  isPrivateOrReservedIP,
+  normalizeAndValidateUrl,
+  inspectSafeRedirects,
+} from '../server/security/validation.ts';
 import { hashPassword, verifyPassword, hashToken } from '../server/security/auth.ts';
 
 describe('Security - SSRF & Private IP Protection', () => {
-  it('correctly blocks loopback addresses (127.0.0.1 and ::1)', () => {
+  it('correctly blocks loopback addresses (127.0.0.1, ::1, and ::ffff:127.0.0.1)', () => {
     expect(isPrivateOrReservedIP('127.0.0.1')).toBe(true);
     expect(isPrivateOrReservedIP('127.0.1.1')).toBe(true);
     expect(isPrivateOrReservedIP('::1')).toBe(true);
+    expect(isPrivateOrReservedIP('::ffff:127.0.0.1')).toBe(true);
   });
 
   it('correctly blocks RFC 1918 private networks (10.x, 172.16-31.x, 192.168.x)', () => {
@@ -20,12 +25,33 @@ describe('Security - SSRF & Private IP Protection', () => {
   it('correctly blocks cloud metadata and link-local addresses (169.254.169.254)', () => {
     expect(isPrivateOrReservedIP('169.254.169.254')).toBe(true);
     expect(isPrivateOrReservedIP('169.254.1.1')).toBe(true);
+    expect(isPrivateOrReservedIP('fe80::1')).toBe(true);
   });
 
   it('allows genuine public IPv4 addresses', () => {
     expect(isPrivateOrReservedIP('8.8.8.8')).toBe(false);
     expect(isPrivateOrReservedIP('1.1.1.1')).toBe(false);
     expect(isPrivateOrReservedIP('142.250.190.46')).toBe(false);
+  });
+
+  it('blocks private IP and local hostnames in redirect inspector even when TEST_REAL_FETCH=true', async () => {
+    const prev = process.env.TEST_REAL_FETCH;
+    process.env.TEST_REAL_FETCH = 'true';
+    try {
+      const loopbackRes = await inspectSafeRedirects('http://127.0.0.1/admin');
+      expect(loopbackRes.blockedReason).toMatch(/private|restricted/i);
+
+      const metaRes = await inspectSafeRedirects('http://169.254.169.254/latest/meta-data/');
+      expect(metaRes.blockedReason).toMatch(/private|restricted/i);
+
+      const localRes = await inspectSafeRedirects('https://service.internal/config');
+      expect(localRes.blockedReason).toMatch(/internal|local/i);
+
+      const portRes = await inspectSafeRedirects('https://example.com:8443/panel');
+      expect(portRes.blockedReason).toMatch(/port/i);
+    } finally {
+      process.env.TEST_REAL_FETCH = prev;
+    }
   });
 });
 

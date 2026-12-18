@@ -18,6 +18,9 @@ import { EmailScanner } from './components/scanners/EmailScanner.tsx';
 import { DomainInspector } from './components/scanners/DomainInspector.tsx';
 import { ScanResultCard } from './components/ScanResultCard.tsx';
 import { HistoryPage } from './components/HistoryPage.tsx';
+import { CybersecurityToolsLabPage } from './components/CybersecurityToolsLabPage.tsx';
+import { IncidentResponsePage } from './components/IncidentResponsePage.tsx';
+import { CyberAwarenessPage } from './components/CyberAwarenessPage.tsx';
 import { SettingsPage } from './components/SettingsPage.tsx';
 import { AuthModal } from './components/AuthModal.tsx';
 import type {
@@ -175,6 +178,24 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  const navigateTools = () => {
+    setCurrentResult(null);
+    setActiveSection('tools');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const navigateIncidents = () => {
+    setCurrentResult(null);
+    setActiveSection('incidents');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const navigateAwareness = () => {
+    setCurrentResult(null);
+    setActiveSection('awareness');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   const navigateSettings = () => {
     setCurrentResult(null);
     setActiveSection('settings');
@@ -207,6 +228,9 @@ export default function App() {
         onCloseMobile={() => setMobileMenuOpen(false)}
         onNavigateHome={navigateHome}
         onNavigateHistory={navigateHistory}
+        onNavigateTools={navigateTools}
+        onNavigateIncidents={navigateIncidents}
+        onNavigateAwareness={navigateAwareness}
         onNavigateSettings={navigateSettings}
         onNavigateProfile={navigateProfile}
         onOpenAuth={() => setAuthModalOpen(true)}
@@ -260,6 +284,15 @@ export default function App() {
                 window.scrollTo({ top: 0, behavior: 'smooth' });
               }}
             />
+          ) : activeSection === 'tools' ? (
+            <CybersecurityToolsLabPage />
+          ) : activeSection === 'incidents' ? (
+            <IncidentResponsePage
+              user={user}
+              onOpenAuth={() => setAuthModalOpen(true)}
+            />
+          ) : activeSection === 'awareness' ? (
+            <CyberAwarenessPage user={user} />
           ) : activeSection === 'settings' || activeSection === 'profile' ? (
             <SettingsPage
               user={user}

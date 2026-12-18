@@ -7,11 +7,22 @@ import {
   LogOut,
   LogIn,
   X,
+  Wrench,
+  AlertTriangle,
+  BookOpen,
 } from 'lucide-react';
 import { Logo } from './Logo.tsx';
 import type { UserProfile } from '../../server/types/index.ts';
 
-export type NavSection = 'home' | 'history' | 'settings' | 'profile' | 'scanner';
+export type NavSection =
+  | 'home'
+  | 'history'
+  | 'tools'
+  | 'incidents'
+  | 'awareness'
+  | 'settings'
+  | 'profile'
+  | 'scanner';
 
 interface SidebarProps {
   activeSection: NavSection;
@@ -20,6 +31,9 @@ interface SidebarProps {
   onCloseMobile: () => void;
   onNavigateHome: () => void;
   onNavigateHistory: () => void;
+  onNavigateTools: () => void;
+  onNavigateIncidents: () => void;
+  onNavigateAwareness: () => void;
   onNavigateSettings: () => void;
   onNavigateProfile: () => void;
   onOpenAuth: () => void;
@@ -33,6 +47,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCloseMobile,
   onNavigateHome,
   onNavigateHistory,
+  onNavigateTools,
+  onNavigateIncidents,
+  onNavigateAwareness,
   onNavigateSettings,
   onNavigateProfile,
   onOpenAuth,
@@ -59,6 +76,33 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: <History className="w-4 h-4 shrink-0" />,
       onClick: () => {
         onNavigateHistory();
+        onCloseMobile();
+      },
+    },
+    {
+      id: 'tools',
+      label: 'Cybersecurity Tools Lab',
+      icon: <Wrench className="w-4 h-4 shrink-0" />,
+      onClick: () => {
+        onNavigateTools();
+        onCloseMobile();
+      },
+    },
+    {
+      id: 'incidents',
+      label: 'Incident Response',
+      icon: <AlertTriangle className="w-4 h-4 shrink-0" />,
+      onClick: () => {
+        onNavigateIncidents();
+        onCloseMobile();
+      },
+    },
+    {
+      id: 'awareness',
+      label: 'Cyber Awareness',
+      icon: <BookOpen className="w-4 h-4 shrink-0" />,
+      onClick: () => {
+        onNavigateAwareness();
         onCloseMobile();
       },
     },

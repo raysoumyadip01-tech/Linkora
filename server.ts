@@ -8,6 +8,7 @@ import { authenticateSession } from './server/security/auth.ts';
 import { scanRouter } from './server/routes/scanRoutes.ts';
 import { authRouter } from './server/routes/authRoutes.ts';
 import { healthRouter } from './server/routes/healthRoutes.ts';
+import { workspaceRouter } from './server/routes/workspaceRoutes.ts';
 
 // Load environment variables
 dotenv.config();
@@ -44,6 +45,7 @@ app.use(authenticateSession);
 app.use('/api/scan', scanRouter);
 app.use('/api/auth', authRouter);
 app.use('/api/health', healthRouter);
+app.use('/api/workspace', workspaceRouter);
 
 // Global JSON parse / unhandled API error sanitizer (never leaks stack traces)
 app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {

@@ -1,0 +1,6 @@
+{
+  "name": "Linkora",
+  "description": "Stop. Scan. Stay Safe. User-friendly cybersecurity platform for detecting phishing URLs, suspicious QR codes, fraudulent emails and potentially dangerous websites.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
